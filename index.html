@@ -8,4 +8,4 @@
 function preview(input){const img=input.nextElementSibling;if(img.src)URL.revokeObjectURL(img.src);img.removeAttribute('src');img.hidden=true;if(input.files[0]){img.src=URL.createObjectURL(input.files[0]);img.hidden=false}}
 form.onchange=e=>{version++;if(files.includes(e.target))preview(e.target);out.textContent='选择完成后，点击开始比对'};
 form.onreset=()=>{version++;setTimeout(()=>files.forEach(preview),0);out.textContent='已清除'};
-</script><script src="assets/ort.min.js"></script><script src="assets/opencv.js"></script><script src="verify.js?v=2"></script></html>
+</script><script src="assets/ort.min.js"></script><script src="assets/opencv.js"></script><script src="verify.js?v=4"></script></html>

@@ -1,11 +1,41 @@
 let runtime;
-async function init() {
+let detectorFileReady = false;
+function download(path, label, report) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('GET', path);
+    request.responseType = 'arraybuffer';
+    let timer;
+    function resetTimer() {
+      clearTimeout(timer);
+      timer = setTimeout(() => request.abort(), 60000);
+    }
+    report('正在下载' + label);
+    request.onprogress = event => {
+      resetTimer();
+      const mb = (event.loaded / 1048576).toFixed(1);
+      report('正在下载' + label + '，已接收 ' + mb + ' MiB');
+    };
+    request.onloadend = () => clearTimeout(timer);
+    request.onabort = () => reject(Error(label + '下载连续 60 秒没有进展，请切换网络后重试'));
+    request.onerror = () => reject(Error(label + '下载失败，请检查网络后重试'));
+    request.onload = () => request.status === 200 ? resolve(new Uint8Array(request.response)) : reject(Error(label + '下载失败（HTTP ' + request.status + '）'));
+    resetTimer();
+    request.send();
+  });
+}
+async function init(report) {
   let cvlib = window.cv;
+  if (!cvlib || !window.ort || !window.WebAssembly) throw Error('图像组件未加载，请在系统浏览器中刷新网页');
   if (cvlib && typeof cvlib.then === 'function' && !cvlib.Mat) {
-    await new Promise((resolve, reject) => cvlib.then(module => {
-      cvlib = module;
-      resolve();
-    }, reject));
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('图像组件启动超时，请在系统浏览器中刷新网页')), 60000);
+      cvlib.then(module => {
+        clearTimeout(timer);
+        cvlib = module;
+        resolve();
+      }, error => { clearTimeout(timer); reject(error) });
+    });
   }
   if (!cvlib?.Mat) {
     await new Promise((resolve, reject) => {
@@ -13,14 +43,24 @@ async function init() {
       cvlib.onRuntimeInitialized = () => {clearTimeout(timer); resolve()};
     });
   }
-  const resp = await fetch('assets/face.xml');
-  if (!resp.ok) throw Error('人脸检测组件下载失败');
-  cvlib.FS_createDataFile('/', 'face.xml', new Uint8Array(await resp.arrayBuffer()), true, false, false);
+  const xml = await download('assets/face.xml', '检测组件', report);
+  const model = await download('assets/face.onnx', '人脸模型（约 77 MB）', report);
+  report('模型已下载，正在手机或电脑上启动计算引擎…');
+  if (!detectorFileReady) {
+    cvlib.FS_createDataFile('/', 'face.xml', xml, true, false, false);
+    detectorFileReady = true;
+  }
   const detector = new cvlib.CascadeClassifier();
   if (!detector.load('face.xml')) throw Error('人脸检测器无法加载');
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.wasmPaths = new URL('assets/',document.baseURI).href;
-  const session = await ort.InferenceSession.create('assets/face.onnx',{executionProviders:['wasm']});
+  let session;
+  try {
+    session = await ort.InferenceSession.create(model,{executionProviders:['wasm']});
+  } catch (error) {
+    detector.delete();
+    throw error;
+  }
   return {cvlib, detector, session};
 }
 async function embedding(file,{cvlib:c, detector, session}) {
@@ -29,9 +69,9 @@ async function embedding(file,{cvlib:c, detector, session}) {
   const mats=[];
   function keep(m){mats.push(m);return m}
   try {
-    if(bmp.width*bmp.height>12000000) throw Error('请选择1200万像素以内的照片');
-    const canvas=document.createElement('canvas');canvas.width=bmp.width;canvas.height=bmp.height;
-    canvas.getContext('2d').drawImage(bmp,0,0);
+    const scale=Math.min(1,1024/Math.max(bmp.width,bmp.height));
+    const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bmp.width*scale));canvas.height=Math.max(1,Math.round(bmp.height*scale));
+    canvas.getContext('2d').drawImage(bmp,0,0,canvas.width,canvas.height);
     const rgba=keep(c.imread(canvas)),gray=keep(new c.Mat()),boxes=keep(new c.RectVector());
     c.cvtColor(rgba,gray,c.COLOR_RGBA2GRAY);
     detector.detectMultiScale(gray,boxes,1.1,5,0,new c.Size(40,40),new c.Size(0,0));
@@ -55,9 +95,15 @@ form.onsubmit=async e=>{
   const n=++version, button=form.querySelector('[type=submit]'), selected=files.map(i=>i.files[0]),tau=Number(document.querySelector('#tau').value);
   button.disabled=true;
   try{
-    out.textContent='正在加载模型并比对…';
-    const ctx=await (runtime??=init());
-    const [a,b]=[await embedding(selected[0],ctx),await embedding(selected[1],ctx)];
+    const report = message => { if (n === version) out.textContent = message };
+    report('正在准备图像组件…');
+    const ctx=await (runtime??=init(report).catch(error => {runtime=undefined; throw error}));
+    const processPhoto = async (file, label) => {
+      report('正在处理照片 ' + label + '，请保持页面打开…');
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return embedding(file,ctx);
+    };
+    const a=await processPhoto(selected[0],'A'), b=await processPhoto(selected[1],'B');
     let dot=0,aa=0,bb=0;
     for(let i=0;i<a.length;i++){dot+=a[i]*b[i];aa+=a[i]**2;bb+=b[i]**2}
     const score=dot/Math.sqrt(aa*bb);
