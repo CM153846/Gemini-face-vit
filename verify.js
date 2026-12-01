@@ -1,6 +1,12 @@
 let runtime;
 async function init() {
-  let cvlib = await window.cv;
+  let cvlib = window.cv;
+  if (cvlib && typeof cvlib.then === 'function' && !cvlib.Mat) {
+    await new Promise((resolve, reject) => cvlib.then(module => {
+      cvlib = module;
+      resolve();
+    }, reject));
+  }
   if (!cvlib?.Mat) {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('图像组件加载超时，请刷新')), 30000);
