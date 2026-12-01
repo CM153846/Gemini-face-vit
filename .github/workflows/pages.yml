@@ -1,0 +1,32 @@
+name: Publish face verification demo
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    environment: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Build static site
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p public/assets
+          cp index.html verify.js public/
+          cd public/assets
+          curl -fsSL --retry 3 https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.18.0.tgz | tar xz --strip-components=2 --wildcards 'package/dist/ort.min.js' 'package/dist/*.wasm'
+          curl -fsSL --retry 3 https://docs.opencv.org/4.10.0/opencv.js -o opencv.js
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/opencv/opencv/4.10.0/data/haarcascades/haarcascade_frontalface_default.xml -o face.xml
+          curl -fsSL --retry 3 https://huggingface.co/bytedance-research/LVFace/resolve/b12702ab1f5c721748e054a66dc90e1edd1f0724/LVFace-T_Glint360K/LVFace-T_Glint360K.onnx -o face.onnx
+          echo 'bf8da0e1e93c432d9a1d874a9ba0990f5859f970e8864b3990f2f33d11f9cdb3  face.onnx' | sha256sum -c -
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - uses: actions/deploy-pages@v4
