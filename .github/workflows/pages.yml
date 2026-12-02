@@ -21,6 +21,9 @@ jobs:
           mkdir -p public/assets
           cp index.html verify.js public/
           cd public/assets
+          curl -fsSL --retry 3 https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx -o yunet.onnx
+          echo '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  yunet.onnx' | sha256sum -c -
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/face_detection_yunet/LICENSE -o yunet-LICENSE.txt
           curl -fsSL --retry 3 https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.18.0.tgz | tar xz --strip-components=2 --wildcards 'package/dist/ort.min.js' 'package/dist/*.wasm'
           curl -fsSL --retry 3 https://docs.opencv.org/4.10.0/opencv.js -o opencv.js
           curl -fsSL --retry 3 https://raw.githubusercontent.com/opencv/opencv/4.10.0/data/haarcascades/haarcascade_frontalface_default.xml -o face.xml
