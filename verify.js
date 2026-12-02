@@ -24,6 +24,28 @@ function download(path, label, report) {
     request.send();
   });
 }
+async function loadModel(report) {
+  const key = new URL('assets/face.onnx?sha=bf8da0e1e93c432d9a1d874a9ba0990f5859f970e8864b3990f2f33d11f9cdb3', self.location.href).href;
+  let cache;
+  try {
+    cache = await caches.open('face-verify-models-v1');
+    const saved = await cache.match(key);
+    if (saved) {
+      const bytes = new Uint8Array(await saved.arrayBuffer());
+      if (bytes.length === 76653813) {
+        report('已读取此设备保存的模型');
+        return bytes;
+      }
+      await cache.delete(key);
+    }
+  } catch { /* Private browsing or insufficient storage can disable the cache. */ }
+  const bytes = await download('assets/face.onnx', '人脸模型（约 77 MB）', report);
+  if (bytes.length !== 76653813) throw Error('模型下载不完整，请重试');
+  if (cache) {
+    try { await cache.put(key, new Response(bytes)) } catch { report('设备存储不足，本次打开期间可复用模型') }
+  }
+  return bytes;
+}
 async function init(report) {
   let cvlib = self.cv;
   if (!cvlib || !self.ort || !self.WebAssembly) throw Error('图像组件未加载，请在系统浏览器中刷新网页');
@@ -44,8 +66,8 @@ async function init(report) {
     });
   }
   const xml = await download('assets/face.xml', '检测组件', report);
-  const model = await download('assets/face.onnx', '人脸模型（约 77 MB）', report);
-  report('模型已下载，正在手机或电脑上启动计算引擎…');
+  const model = await loadModel(report);
+  report('正在启动本机计算引擎…');
   if (!detectorFileReady) {
     cvlib.FS_createDataFile('/', 'face.xml', xml, true, false, false);
     detectorFileReady = true;
@@ -63,15 +85,64 @@ async function init(report) {
   }
   return {cvlib, detector, session};
 }
-async function embedding(photo,{cvlib:c, detector, session}) {
+// Recheck ambiguous cascade detections with YuNet (OpenCV Zoo, March 2023).
+async function confirmFace(rgba, c, context, keep) {
+  context.confirmDetector ??= await ort.InferenceSession.create('assets/yunet.onnx', {executionProviders:['wasm']});
+  const net = context.confirmDetector, side = 640;
+  const scale = Math.min(side / rgba.cols, side / rgba.rows);
+  const width = Math.max(1, Math.round(rgba.cols * scale)), height = Math.max(1, Math.round(rgba.rows * scale));
+  const resized = keep(new c.Mat());
+  c.resize(rgba, resized, new c.Size(width,height));
+  const plane = side * side, bgr = new Float32Array(3 * plane);
+  const pixels = resized.data;
+  for (let y=0; y<height; y++) for (let x=0; x<width; x++) {
+    const target=y*side+x, source=(y*width+x)*4;
+    bgr[target]=pixels[source+2]; bgr[plane+target]=pixels[source+1]; bgr[2*plane+target]=pixels[source];
+  }
+  const input = new ort.Tensor('float32', bgr, [1,3,side,side]);
+  let outputs;
+  try {
+    outputs = await net.run({[net.inputNames[0]]:input});
+    const candidates = [];
+    for (const stride of [8,16,32]) {
+      const cls = outputs['cls_'+stride].data, obj = outputs['obj_'+stride].data, box = outputs['bbox_'+stride].data;
+      const columns = side / stride;
+      for (let i=0; i<cls.length; i++) {
+        const score=Math.sqrt(Math.min(1,Math.max(0,cls[i]))*Math.min(1,Math.max(0,obj[i])));
+        if (score < 0.85) continue;
+        const cx=(i%columns+box[i*4])*stride, cy=(Math.floor(i/columns)+box[i*4+1])*stride;
+        if (cx>=width || cy>=height) continue;
+        const w=Math.exp(box[i*4+2])*stride, h=Math.exp(box[i*4+3])*stride;
+        const x=Math.max(0,Math.floor((cx-w/2)/scale)), y=Math.max(0,Math.floor((cy-h/2)/scale));
+        const right=Math.min(rgba.cols,Math.ceil((cx+w/2)/scale)), bottom=Math.min(rgba.rows,Math.ceil((cy+h/2)/scale));
+        if (right>x && bottom>y) candidates.push({x,y,width:right-x,height:bottom-y,score});
+      }
+    }
+    candidates.sort((a,b)=>b.score-a.score);
+    const best=candidates[0];
+    if (!best) throw Error('没有确认到清晰人脸，请选择正面照片');
+    for (const box of candidates.slice(1)) {
+      const w=Math.max(0,Math.min(best.x+best.width,box.x+box.width)-Math.max(best.x,box.x));
+      const h=Math.max(0,Math.min(best.y+best.height,box.y+box.height)-Math.max(best.y,box.y));
+      const overlap=w*h/(box.width*box.height+best.width*best.height-w*h);
+      if (overlap<0.3) throw Error('确认有多张人脸，请裁剪出要比对的人');
+    }
+    return best;
+  } finally {
+    input.dispose?.();
+    if (outputs) Object.values(outputs).forEach(t=>t.dispose?.());
+  }
+}
+async function embedding(photo,context) {
+  const {cvlib:c, detector, session}=context;
   const mats=[];
   function keep(m){mats.push(m);return m}
   try {
     const rgba=keep(c.matFromImageData(photo)),gray=keep(new c.Mat()),boxes=keep(new c.RectVector());
     c.cvtColor(rgba,gray,c.COLOR_RGBA2GRAY);
     detector.detectMultiScale(gray,boxes,1.1,5,0,new c.Size(40,40),new c.Size(0,0));
-    if(boxes.size()!==1) throw Error(boxes.size()?'检测到多张人脸，请选择单人照片':'没有检测到人脸，请选择清晰正面照');
-    const r=boxes.get(0), pad=Math.floor(Math.max(r.width,r.height)*.18);
+    const r=boxes.size()===1 ? boxes.get(0) : await confirmFace(rgba,c,context,keep);
+    const pad=Math.floor(Math.max(r.width,r.height)*.18);
     const x=Math.max(0,r.x-pad), y=Math.max(0,r.y-pad);
     const roi=keep(rgba.roi(new c.Rect(x,y,Math.min(rgba.cols,r.x+r.width+pad)-x,Math.min(rgba.rows,r.y+r.height+pad)-y)));
     const small=keep(new c.Mat());c.resize(roi,small,new c.Size(112,112),0,0,c.INTER_LINEAR);
@@ -87,14 +158,17 @@ async function embedding(photo,{cvlib:c, detector, session}) {
 }
 
 if (typeof document === 'undefined') {
-  self.onmessage = async ({data: {photos, threshold}}) => {
-    const report = message => self.postMessage({message});
+  let queue = Promise.resolve();
+  self.onmessage = ({data}) => { queue = queue.then(() => run(data)); };
+  async function run({photos, threshold, id}) {
+    const report = message => self.postMessage({message,id});
     try {
       if (!runtime) {
         report('正在加载图像与计算组件…');
         importScripts('assets/ort.min.js', 'assets/opencv.js');
         runtime = await init(report);
       }
+      if (!photos) { self.postMessage({ready:true,id}); return; }
       report('正在处理照片 A…');
       const a = await embedding(photos[0], runtime);
       report('正在处理照片 B…');
@@ -105,9 +179,9 @@ if (typeof document === 'undefined') {
       }
       const score = dot / Math.sqrt(aa*bb);
       if (!Number.isFinite(score)) throw Error('无法生成有效特征');
-      self.postMessage({result: (score >= threshold ? '可能为同一人' : '可能为不同人') + '　相似度 ' + score.toFixed(4)});
+      self.postMessage({id,result: (score >= threshold ? '可能为同一人' : '可能为不同人') + '　相似度 ' + score.toFixed(4)});
     } catch (err) {
-      self.postMessage({error: String(err.message || err)});
+      self.postMessage({id,error: String(err.message || err)});
     }
   };
 } else {
@@ -118,18 +192,57 @@ if (typeof document === 'undefined') {
   const submit = form.querySelector('[type=submit]');
   let worker, timer, version = 0;
 
-  function stop() {
+  const engine = document.querySelector('#engine');
+  let warmTimer;
+  function warm() {
+    worker = new Worker(scriptURL);
+    const instance = worker;
+    function watchWarm() {
+      clearTimeout(warmTimer);
+      warmTimer=setTimeout(()=>broken('模型准备超时，请点击开始比对重试'),120000);
+    }
+    function broken(message) {
+      if (worker !== instance) return;
+      stop(true);
+      engine.textContent = message;
+      out.textContent = message;
+    }
+    worker.onerror = e => broken(e.message || '计算组件异常退出，请重试');
+    worker.onmessageerror = () => broken('计算结果读取失败，请重试');
+    worker.onmessage = ({data}) => {
+      if (worker !== instance) return;
+      if (data.id === 0) {
+        if (data.message) { engine.textContent = data.message; watchWarm(); if (submit.disabled) progress('等待本机模型就绪…'); return; }
+        clearTimeout(warmTimer);
+        if (data.error) { broken(data.error); return; }
+        engine.textContent = '本机模型已就绪';
+        return;
+      }
+      if (data.id !== version) return;
+      if (data.message) { progress(data.message); return; }
+      clearTimeout(timer);
+      submit.disabled = false;
+      out.textContent = data.error ? '比对未完成：' + data.error : data.result;
+    };
+    watchWarm();
+    worker.postMessage({id:0});
+  }
+  function stop(release=false) {
     version++;
     clearTimeout(timer);
-    worker?.terminate();
-    worker = null;
+    if (release) {
+      clearTimeout(warmTimer);
+      worker?.terminate();
+      worker = null;
+    }
     submit.disabled = false;
   }
   function progress(message) {
     out.textContent = message;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      stop();
+      stop(true);
+      engine.textContent = '计算组件待重启';
       out.textContent = message + ' 超过两分钟没有进展，已停止。请重试，或用系统浏览器打开。';
     }, 120000);
   }
@@ -201,19 +314,10 @@ if (typeof document === 'undefined') {
         photos.push(await pixels(input));
         if (current !== version) return;
       }
-      worker ??= new Worker(scriptURL);
-      worker.onmessage = ({data}) => {
-        if (current !== version) return;
-        if (data.error) return fail(data.error);
-        if (data.message) return progress(data.message);
-        clearTimeout(timer);
-        submit.disabled = false;
-        out.textContent = data.result;
-      };
-      worker.onerror = event => fail(event.message || '计算组件异常退出，请重新比对');
-      worker.onmessageerror = () => fail('浏览器未能读取计算结果，请重试');
-      progress('正在启动后台计算…');
-      worker.postMessage({photos, threshold: form.querySelector('#tau').valueAsNumber}, photos.map(photo => photo.data.buffer));
+      if (!worker) warm();
+      progress('等待本机计算…');
+      worker.postMessage({id:current,photos, threshold: form.querySelector('#tau').valueAsNumber}, photos.map(photo => photo.data.buffer));
     } catch (err) { fail(err.message || String(err)) }
   };
+  try { warm() } catch (err) { engine.textContent = '模型准备失败：' + err.message }
 }

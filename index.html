@@ -4,4 +4,5 @@
 <form><div class="pair"><label class="card">照片 A<input required type="file" accept="image/jpeg,image/png"><img hidden alt="照片 A 预览"></label><label class="card">照片 B<input required type="file" accept="image/jpeg,image/png"><img hidden alt="照片 B 预览"></label></div>
 <div class="tools"><label>判定阈值 <input id="tau" type="number" required min="-1" max="1" step="0.001" value="0.206"></label><button type="submit">开始比对</button><button type="reset">清除</button></div></form>
 <output aria-live="polite">等待选择照片</output></main>
-<script src="verify.js?v=5"></script></html>
+<p id="engine" role="status">正在准备本机模型…</p>
+<script src="verify.js?v=6"></script></html>
